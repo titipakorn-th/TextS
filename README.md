@@ -14,7 +14,7 @@ TextS is a macOS menu bar app that captures a screen region, recognizes its text
 - See an on-screen confirmation and hear the macOS Glass sound when text is copied.
 - Recognize text with automatic language detection and language correction.
 - Keep the recognizer loaded between captures.
-- Load the recognizer's models in the background at launch, so the first capture does not wait for them.
+- Choose which languages TextS prepares in the background at launch.
 - Retry a failed OCR helper once with a fresh process and the same recognition mode.
 - Update from the menu bar when a newer release is published.
 - Run OCR on an image from the command line.
@@ -23,7 +23,19 @@ TextS uses the OCR models built into macOS and does not bundle separate language
 
 The list can change with macOS updates. It includes script and regional variants, and language support does not guarantee accurate recognition for every image. A selection that mixes two scripts, such as a Chinese menu next to English words, is read line by line, and a line that is mostly Latin can lose its Chinese half.
 
-With **Faster recognition** off, every capture uses the accurate recognizer, including retries after a helper failure. macOS compiles the recognizer's models the first time a picture is read, which on a cold Mac takes tens of seconds. Every language TextS asks for needs its own correction model, and building those is what makes the first read slow: asking for all thirty-three took 46 seconds to build, while the seven TextS asks for take a few seconds and read every script the same. macOS also builds a separate model, about 15 seconds each, the first time it meets Thai, Cyrillic or Arabic text, and throws every compiled model away whenever TextS is updated. TextS loads those models in the background at launch, and allows 90 seconds per capture so a model that is still compiling is not cut off. If a helper fails, TextS retries once with the same image and the same mode. If both attempts fail, TextS reports the error and keeps your selected mode for the next capture.
+## Capture languages
+
+The first time you open TextS, check the languages you usually capture and click **Save**. TextS suggests languages from your Mac’s preferred languages and enabled keyboards. **Use Suggestions** or closing the window accepts the initial suggestions. To change your choices, open **Settings… → Capture languages → Choose…**.
+
+TextS saves your choices on this Mac. It does not build a profile from your screenshots or recognized text. The selection controls which sample texts TextS reads at launch. Accurate recognition still detects other supported languages automatically.
+
+Preparation starts when you save and on every subsequent launch, even if you never take a capture. TextS prepares English first if selected, otherwise the first selected language in the list. It keeps that helper running and prepares any remaining languages separately. An English-only profile skips this second step. Preparation leaves your clipboard untouched.
+
+The first launch after an update can take tens of seconds while macOS compiles models. While the menu says **Preparing accurate recognition…**, you can select text as usual. An accurate capture waits for the remaining preparation time. **Preparing additional languages…** means the first language is available. Turn on **Launch at Login** in Settings to start this work when you sign in.
+
+## Recognition modes
+
+With **Faster recognition** off, every capture uses the accurate recognizer. TextS allows up to 90 seconds per accurate attempt. If a helper fails, TextS retries once with the same image and mode. If both attempts fail, TextS reports the error and keeps your selected mode for the next capture.
 
 **Faster recognition** asks the quicker recognizer, which has a model for English, French, German, Italian, Spanish and Portuguese. It reads some other scripts well and turns others into Latin nonsense, so leave the setting off if you read Thai, Chinese, Korean, Russian or Arabic. TextS falls back to the accurate recognizer when the quicker one finds nothing at all, which is why a selection in those languages can still come back correct.
 

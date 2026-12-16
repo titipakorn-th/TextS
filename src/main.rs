@@ -46,7 +46,7 @@ fn run() -> Result<(), String> {
     let mut warmup = false;
     for arg in env::args_os().skip(1) {
         if arg == "--help" || arg == "-h" {
-            println!("Usage: textsniper-rs [--server] [--warmup] [IMAGE]\n\nSelect a screen region or OCR an image, then copy recognized text to the clipboard.\n\nWith --server, read one request per line from standard input and answer each with\na single line of \"OK <bytes>\", \"HELPER_ERROR <bytes>\" or \"ERROR <bytes>\" followed by that\nmany bytes of UTF-8. A request is an image path, optionally prefixed with \"fast\\t\" for\nthe quicker recognition level. The process stays alive so the OCR models stay loaded.\n\nWith --warmup, load the recognition models for an image and exit. Nothing is printed\nor copied, and the exit code says whether the accurate recognizer works.");
+            println!("Usage: textsniper-rs [--server] [--warmup] [IMAGE]\n\nSelect a screen region or OCR an image, then copy recognized text to the clipboard.\n\nWith --server, read one request per line from standard input and answer each with\na single line of \"OK <bytes>\", \"HELPER_ERROR <bytes>\" or \"ERROR <bytes>\" followed by that\nmany bytes of UTF-8. A request is an image path, optionally prefixed with \"fast\\t\" for\nthe quicker recognition level or \"warmup\\t\" to recognize without copying. The process\nstays alive so the OCR models stay loaded.\n\nWith --warmup, load the recognition models for an image and exit. Nothing is printed\nor copied, and the exit code says whether the accurate recognizer works.");
             return Ok(());
         } else if arg == "--server" {
             server = true;
@@ -87,7 +87,7 @@ fn run() -> Result<(), String> {
 }
 
 /// Keeps Vision loaded between requests. Each input line is an image path,
-/// optionally prefixed with `fast\t` to use the quicker recognition level. Every
+/// optionally prefixed with `fast\t` for quick OCR or `warmup\t` to skip copying. Every
 /// request answers with one length-prefixed frame, so a caller can stay
 /// connected for the lifetime of the app instead of paying process start on
 /// every capture.
@@ -114,7 +114,9 @@ fn serve() -> Result<(), String> {
             if text.trim().is_empty() {
                 return Err("no text found".into());
             }
-            set_clipboard(&text)?;
+            if level != "warmup" {
+                set_clipboard(&text)?;
+            }
             Ok(text)
         });
         // An image with nothing on it is an answer, not a fault.

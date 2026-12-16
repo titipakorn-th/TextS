@@ -85,6 +85,7 @@ final class OCRWorker: @unchecked Sendable {
     private let input: FileHandle
     private let output: FileHandle
     private let queue = DispatchQueue(label: "com.prince.textsniper.ocr")
+    private var warmupFailed = false // Accessed only on queue.
 
     var isRunning: Bool { process.isRunning }
 
@@ -139,23 +140,83 @@ final class OCRWorker: @unchecked Sendable {
         output = outputPipe.fileHandleForReading
     }
 
-    func recognize(at path: String, fast: Bool) -> CaptureOutcome {
-        queue.sync {
-            // One deadline covers the whole frame. Reading the pipe directly
-            // waited for as long as the helper wanted, including forever when
-            // it wedged, and that left the app unable to capture anything again.
-            // The accurate recognizer gets more room because it may still be
-            // waiting for the neural engine to compile its models.
-            let timeout = frameTimeoutOverride ?? (fast ? Self.quickFrameTimeout : Self.accurateFrameTimeout)
-            let deadline = Date().addingTimeInterval(timeout)
-            let request = fast ? "fast\t\(path)\n" : "\(path)\n"
-            do {
-                try input.write(contentsOf: Data(request.utf8))
-            } catch {
-                return .helperFailed("Could not reach the OCR helper: \(error.localizedDescription)")
-            }
-            return readFrame(deadline: deadline)
+    /// Start a real server and load the accurate model without touching the
+    /// pasteboard. The caller can use the returned worker immediately.
+    @MainActor
+    static func preparing(lines: [String], completion: @escaping @MainActor (OCRWorker, Bool) -> Void) -> OCRWorker? {
+        guard let image = warmupImage(lines: lines) else { return nil }
+        guard let worker = OCRWorker() else {
+            try? FileManager.default.removeItem(at: image)
+            return nil
         }
+        worker.warmUp(at: image.path) { ready in
+            try? FileManager.default.removeItem(at: image)
+            DispatchQueue.main.async { completion(worker, ready) }
+        }
+        return worker
+    }
+
+    @MainActor
+    static func warmupImage(lines: [String]) -> URL? {
+        let size = NSSize(width: 360, height: 32 + CGFloat(lines.count) * 32)
+        let image = NSImage(size: size)
+        image.lockFocus()
+        NSColor.white.setFill()
+        NSRect(origin: .zero, size: size).fill()
+        for (index, line) in lines.enumerated() {
+            (line as NSString).draw(
+                in: NSRect(x: 16, y: 16 + CGFloat(index) * 32, width: size.width - 32, height: 32),
+                withAttributes: [.font: NSFont.systemFont(ofSize: 20),
+                                 .foregroundColor: NSColor.black])
+        }
+        image.unlockFocus()
+        guard let tiff = image.tiffRepresentation,
+              let bitmap = NSBitmapImageRep(data: tiff),
+              let png = bitmap.representation(using: .png, properties: [:]) else { return nil }
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("textsniper-warmup-\(UUID().uuidString).png")
+        do {
+            try png.write(to: url)
+            return url
+        } catch {
+            return nil
+        }
+    }
+
+    /// Reserve the first request before returning. A capture arriving during
+    /// warmup can use this same process without starting a second compilation.
+    func warmUp(at path: String, completion: @escaping @Sendable (Bool) -> Void) {
+        queue.async { [self] in
+            let deadline = Date().addingTimeInterval(frameTimeoutOverride ?? Self.accurateFrameTimeout)
+            let outcome = send("warmup\t\(path)\n", deadline: deadline)
+            if case .success = outcome {
+                completion(true)
+            } else {
+                // A partial warmup frame must never become the capture's reply.
+                warmupFailed = true
+                completion(false)
+            }
+        }
+    }
+
+    func recognize(at path: String, fast: Bool) -> CaptureOutcome {
+        let timeout = frameTimeoutOverride ?? (fast ? Self.quickFrameTimeout : Self.accurateFrameTimeout)
+        let deadline = Date().addingTimeInterval(timeout)
+        return queue.sync {
+            guard !warmupFailed, deadline.timeIntervalSinceNow > 0 else {
+                return .helperFailed("The OCR helper stopped responding.")
+            }
+            return send(fast ? "fast\t\(path)\n" : "\(path)\n", deadline: deadline)
+        }
+    }
+
+    private func send(_ request: String, deadline: Date) -> CaptureOutcome {
+        do {
+            try input.write(contentsOf: Data(request.utf8))
+        } catch {
+            return .helperFailed("Could not reach the OCR helper: \(error.localizedDescription)")
+        }
+        return readFrame(deadline: deadline)
     }
 
     func stop() {
@@ -369,6 +430,10 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
     private var loginDescription: NSTextField!
     private var shortcutControl: NSButton!
     private var settingsWindow: NSWindow?
+    private var languagePicker: LanguagePicker?
+    private let languageSummary = NSTextField(labelWithString: "")
+    private var languageProfile = LanguageProfile.saved()
+    private var warmupPending = false
     private var isCapturing = false
     private var shortcut = GlobalShortcut.loadSaved()
     private var hotKey: EventHotKeyRef?
@@ -380,6 +445,9 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
     private var feedbackDismissal: DispatchWorkItem?
     private var feedbackGeneration = 0
     private var ocrWorker: OCRWorker?
+    private var warmingWorker: OCRWorker?
+    private var scriptWorker: OCRWorker?
+    private let warmupItem = NSMenuItem(title: "Preparing accurate recognition…", action: nil, keyEquivalent: "")
     private var fastControl: NSButton!
     private var fastDescription: NSTextField!
     private var recognizerStatus: NSTextField!
@@ -394,6 +462,8 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
         captureItem.title = "Capture Text (\(shortcut.displayName))"
         captureItem.target = self
         menu.addItem(captureItem)
+        warmupItem.isHidden = true
+        menu.addItem(warmupItem)
         let settingsItem = NSMenuItem(title: "Settings…", action: #selector(openSettings), keyEquivalent: ",")
         settingsItem.target = self
         menu.addItem(settingsItem)
@@ -418,99 +488,104 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
         menu.delegate = self
         registerHotKey()
         createSettingsWindow()
-        startWarmup()
+        if languageProfile == nil {
+            chooseLanguages()
+        } else {
+            startWarmup()
+        }
         checkForUpdatesInBackground()
     }
 
-    /// Loads the recognition models ahead of the first capture.
-    ///
-    /// The neural engine compiles these models the first time a picture is
-    /// read, and on a busy Mac that takes over a minute. Doing it here keeps
-    /// that wait off the capture. It runs in a throwaway process because a
-    /// read that takes that long leaves the recognizer unable to read
-    /// anything else, and this one has no more reading to do.
-    ///
-    /// Nothing waits for this and nothing depends on it. The mode a capture
-    /// uses is the mode the user picked, whatever this is doing.
-    private func startWarmup() {
-        guard let imageURL = Self.warmupImage() else { return }
-        let warmup = Process()
-        warmup.executableURL = Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/textsniper-rs")
-        warmup.arguments = ["--warmup", imageURL.path]
-        warmup.standardOutput = FileHandle.nullDevice
-        warmup.standardError = FileHandle.nullDevice
-        DispatchQueue.global(qos: .utility).async {
-            do {
-                try warmup.run()
-                warmup.waitUntilExit()
-            } catch {
-                // A warmup that cannot start is not worth reporting: the
-                // capture will read the models itself if it has to.
+    @objc private func chooseLanguages() {
+        if languagePicker == nil {
+            let profile = languageProfile ?? LanguageProfile.suggested(
+                preferred: Locale.preferredLanguages, keyboards: CaptureLanguage.keyboardLanguages())
+            languagePicker = LanguagePicker(profile: profile, firstLaunch: languageProfile == nil) { [weak self] selected in
+                guard let self else { return }
+                self.languagePicker = nil
+                guard selected != self.languageProfile else { return }
+                selected.save()
+                self.languageProfile = selected
+                self.languageSummary.stringValue = selected.summary
+                self.startWarmup()
             }
-            try? FileManager.default.removeItem(at: imageURL)
         }
+        languagePicker?.showWindow(nil)
+        NSApp.activate(ignoringOtherApps: true)
     }
 
-    /// A short line of text in each script the accurate recognizer reads with
-    /// its own model. It only has to be readable: the point is to pull the
-    /// models in, so a small picture is quick to read once they arrive. macOS
-    /// compiles a model the first time it meets a script, about 15 seconds
-    /// each, and throws them all away when the helper binary changes, so a
-    /// script missing here makes the first capture after an update wait. Thai,
-    /// Cyrillic and Arabic each build one the Latin and CJK lines do not.
-    private static func warmupImage() -> URL? {
-        let size = NSSize(width: 520, height: 290)
-        let image = NSImage(size: size)
-        image.lockFocus()
-        NSColor.white.setFill()
-        NSRect(origin: .zero, size: size).fill()
-        let lines = ["TextS is loading its recognizer", "中文字符识别", "中文字符識別",
-                     "日本語の文字", "한국어 문자", "ภาษาไทยอ่านได้", "Русский текст", "النص العربي"]
-        for (index, line) in lines.enumerated() {
-            (line as NSString).draw(
-                in: NSRect(x: 16, y: 16 + CGFloat(index) * 32, width: size.width - 32, height: 32),
-                withAttributes: [.font: NSFont.systemFont(ofSize: 20),
-                                 .foregroundColor: NSColor.black])
+    /// A capture owns its worker until selection, recognition and any retry
+    /// have finished. Changing languages must not interrupt any of those.
+    private func startWarmup() {
+        guard let profile = languageProfile else { return }
+        warmupPending = isCapturing
+        guard !warmupPending else { return }
+        scriptWorker?.stop()
+        scriptWorker = nil
+        warmingWorker?.stop()
+        retireOCR()
+        warmingWorker = OCRWorker.preparing(lines: [profile.primarySample]) { [weak self] worker, ready in
+            guard let self, self.warmingWorker === worker else {
+                worker.stop()
+                return
+            }
+            self.warmingWorker = nil
+            if self.feedbackDetail?.stringValue == self.warmupItem.title {
+                self.feedbackDetail?.stringValue = "Working on your selection."
+            }
+            if !ready {
+                worker.stop()
+                if self.ocrWorker === worker { self.ocrWorker = nil }
+            } else {
+                if self.ocrWorker == nil { self.ocrWorker = worker }
+                if self.ocrWorker !== worker { worker.stop() }
+                self.warmUpOtherScripts(profile.additionalSamples)
+            }
+            self.updateRecognizerStatus()
         }
-        image.unlockFocus()
-        guard let tiff = image.tiffRepresentation,
-              let bitmap = NSBitmapImageRep(data: tiff),
-              let png = bitmap.representation(using: .png, properties: [:]) else { return nil }
-        let url = FileManager.default.temporaryDirectory
-            .appendingPathComponent("textsniper-warmup-\(UUID().uuidString).png")
-        do {
-            try png.write(to: url)
-            return url
-        } catch {
-            return nil
+        updateRecognizerStatus()
+    }
+
+    /// These scripts can each require another compilation. Keep that work
+    /// off the capture queue and discard the process when it finishes.
+    private func warmUpOtherScripts(_ lines: [String]) {
+        guard !lines.isEmpty else { return }
+        scriptWorker = OCRWorker.preparing(lines: lines) { [weak self] worker, _ in
+            worker.stop()
+            guard let self, self.scriptWorker === worker else { return }
+            self.scriptWorker = nil
+            self.updateRecognizerStatus()
         }
     }
 
     func applicationWillTerminate(_ notification: Notification) {
         if let hotKey { UnregisterEventHotKey(hotKey) }
         if let eventHandler { RemoveEventHandler(eventHandler) }
+        warmingWorker?.stop()
+        scriptWorker?.stop()
         ocrWorker?.stop()
         ocrWorker = nil
     }
 
     @objc func capture() {
         guard !isCapturing else { return }
-        guard let worker = ensureOCR() else {
+        let fast = fastRecognition
+        guard let worker = ensureOCR(fast: fast) else {
             showFeedback(title: "Couldn’t copy text", detail: "Could not start OCR.", success: false)
             return
         }
         isCapturing = true
-        let fast = fastRecognition
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let outcome = captureSelection(
                 fast: fast,
-                onRecognizing: { DispatchQueue.main.async { self?.showRecognizing() } },
+                onRecognizing: { DispatchQueue.main.async { self?.showRecognizing(fast: fast) } },
                 worker: { worker },
                 replacement: { DispatchQueue.main.sync { self?.restartOCR() } }
             )
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.isCapturing = false
+                defer { if self.warmupPending { self.startWarmup() } }
                 switch outcome {
                 case .success:
                     self.showFeedback(title: "Copied to clipboard", detail: "Your text is ready to paste.", success: true)
@@ -604,6 +679,22 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
         shortcutRow.alignment = .centerY
         shortcutRow.distribution = .equalSpacing
 
+        let languagesTitle = NSTextField(labelWithString: "Capture languages")
+        languageSummary.stringValue = languageProfile?.summary ?? "Choose languages to prepare at launch"
+        languageSummary.font = .systemFont(ofSize: 11)
+        languageSummary.textColor = .secondaryLabelColor
+        languageSummary.lineBreakMode = .byTruncatingTail
+        languageSummary.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        let languageLabels = NSStackView(views: [languagesTitle, languageSummary])
+        languageLabels.orientation = .vertical
+        languageLabels.alignment = .leading
+        languageLabels.spacing = 4
+        let editLanguages = NSButton(title: "Choose…", target: self, action: #selector(chooseLanguages))
+        editLanguages.setContentCompressionResistancePriority(.required, for: .horizontal)
+        let languageRow = NSStackView(views: [languageLabels, editLanguages])
+        languageRow.distribution = .equalSpacing
+        languageRow.alignment = .centerY
+
         fastControl = NSButton(checkboxWithTitle: "Faster recognition", target: self, action: #selector(toggleFastRecognition))
         // The quick recognizer has a model for a few languages only, and it
         // makes nonsense of the others instead of admitting it cannot read
@@ -636,7 +727,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
         note.textColor = .tertiaryLabelColor
 
         let divider = separator()
-        let stack = NSStackView(views: [header, divider, sectionTitle, shortcutRow, fastRow, recognizerStatus, loginRow, note])
+        let stack = NSStackView(views: [header, divider, sectionTitle, shortcutRow, languageRow, fastRow, recognizerStatus, loginRow, note])
         stack.orientation = .vertical
         stack.alignment = .leading
         stack.spacing = 19
@@ -648,6 +739,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
             icon.heightAnchor.constraint(equalToConstant: 42),
             divider.widthAnchor.constraint(equalTo: stack.widthAnchor),
             shortcutRow.widthAnchor.constraint(equalTo: stack.widthAnchor),
+            languageRow.widthAnchor.constraint(equalTo: stack.widthAnchor),
             stack.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 28),
             stack.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -28),
             stack.topAnchor.constraint(equalTo: content.topAnchor, constant: 26),
@@ -684,7 +776,13 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
     /// Shows which recognizer the next capture uses, so the mode is never a
     /// guess.
     private func updateRecognizerStatus() {
-        recognizerStatus?.stringValue = recognizerInUse(settingOn: fastRecognition).status
+        let preparing = warmingWorker != nil && !fastRecognition
+        let moreLanguages = scriptWorker != nil && !fastRecognition
+        warmupItem.title = moreLanguages ? "Preparing additional languages…" : "Preparing accurate recognition…"
+        warmupItem.isHidden = !preparing && !moreLanguages
+        recognizerStatus?.stringValue = preparing || moreLanguages
+            ? warmupItem.title + " You can select text now."
+            : recognizerInUse(settingOn: fastRecognition).status
     }
 
     private func separator() -> NSView {
@@ -705,7 +803,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
 
     /// Shown as soon as a region is selected, so a slow recognition reads as
     /// progress instead of a hang. `showFeedback` replaces it with the result.
-    private func showRecognizing() {
+    private func showRecognizing(fast: Bool) {
         if feedbackPanel == nil { createFeedbackPanel() }
         guard let panel = feedbackPanel,
               let icon = feedbackIcon,
@@ -718,7 +816,9 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
         icon.image = NSImage(systemSymbolName: "text.viewfinder", accessibilityDescription: "Recognizing")
         icon.contentTintColor = .controlAccentColor
         titleLabel.stringValue = "Recognizing…"
-        detailLabel.stringValue = "Working on your selection."
+        detailLabel.stringValue = !fast && warmingWorker != nil
+            ? warmupItem.title
+            : "Working on your selection."
         positionFeedback(panel)
         // Loading the models can take a while the first time, so say so
         // rather than leaving the panel looking stuck.
@@ -848,7 +948,15 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
     /// Returns a running helper, starting or replacing one as needed. A helper
     /// that has grown past its memory limit, or that is no longer running, is
     /// retired here so the next capture gets a fresh process.
-    private func ensureOCR() -> OCRWorker? {
+    private func ensureOCR(fast: Bool) -> OCRWorker? {
+        if !fast, let warmingWorker {
+            if ocrWorker !== warmingWorker { ocrWorker?.stop() }
+            ocrWorker = warmingWorker
+            return warmingWorker
+        }
+        if fast, let warmingWorker, ocrWorker === warmingWorker {
+            ocrWorker = nil
+        }
         if let worker = ocrWorker, worker.isRunning, !worker.overMemoryLimit { return worker }
         ocrWorker?.stop()
         guard let worker = OCRWorker() else { return nil }

@@ -23,6 +23,89 @@ func check(_ passed: Bool, _ message: String) {
     }
 }
 
+@MainActor
+func checkLanguageProfiles() {
+    let suite = "TextS.profile-test.\(UUID().uuidString)"
+    let defaults = UserDefaults(suiteName: suite)!
+    defer { defaults.removePersistentDomain(forName: suite) }
+    check(LanguageProfile.saved(in: defaults) == nil, "a new user has no saved profile")
+    check(LanguageProfile(ids: []) == nil && LanguageProfile(ids: ["unknown"]) == nil,
+          "an empty or obsolete profile needs new suggestions")
+    check(CaptureLanguage.identifier(for: "zh-TW") == "zh-Hant"
+          && CaptureLanguage.identifier(for: "zh_Hans_CN") == "zh-Hans"
+          && CaptureLanguage.identifier(for: "nb-NO") == "no",
+          "region and keyboard identifiers map to the right script")
+    let suggestions = LanguageProfile.suggested(preferred: ["en-GB", "zh-HK"], keyboards: ["en", "ja", "unknown"])
+    check(suggestions.languages.map(\.id) == ["en", "zh-Hant", "ja"],
+          "preferred languages and keyboard suggestions merge without duplicates")
+    check(suggestions.additionalSamples == ["中文字符識別", "日本語の文字"],
+          "background work contains only the other selected languages")
+    check(LanguageProfile.suggested(preferred: ["unknown"], keyboards: []).languages.map(\.id) == ["en"],
+          "unknown preferences fall back to English")
+    let japanese = LanguageProfile(ids: ["ja"])!
+    check(japanese.primarySample == "日本語の文字" && japanese.additionalSamples.isEmpty,
+          "a non-English profile does not warm English")
+    japanese.save(in: defaults)
+    check(LanguageProfile.saved(in: defaults) == japanese, "language choices survive a relaunch")
+
+    _ = NSApplication.shared
+    func buttons(in view: NSView) -> [NSButton] {
+        if let button = view as? NSButton { return [button] }
+        return view.subviews.flatMap(buttons)
+    }
+    var saved: LanguageProfile?
+    let picker = LanguagePicker(profile: suggestions, firstLaunch: true) { saved = $0 }
+    let controls = buttons(in: picker.window!.contentView!)
+    let selected = controls.filter { $0.state == .on }
+    check(selected.compactMap { $0.identifier?.rawValue } == suggestions.languages.map(\.id),
+          "the first launch picker checks suggestions")
+    let save = controls.first { $0.title == "Save" }!
+    selected.forEach { $0.performClick(nil) }
+    check(!save.isEnabled, "the picker prevents an empty selection")
+    controls.first { $0.title == "English" }!.performClick(nil)
+    save.performClick(nil)
+    check(saved?.languages.map(\.id) == ["en"] && saved?.additionalSamples.isEmpty == true,
+          "saving English alone skips all additional warmup")
+    let edit = LanguagePicker(profile: japanese, firstLaunch: false) { saved = $0 }
+    let editControls = buttons(in: edit.window!.contentView!)
+    editControls.first { $0.title == "English" }!.performClick(nil)
+    editControls.first { $0.title == "Cancel" }!.performClick(nil)
+    check(saved == japanese, "canceling a language edit preserves the saved choices")
+}
+
+MainActor.assumeIsolated { checkLanguageProfiles() }
+
+// The warmup is queued before the first selection, even when the user
+// starts a capture before the helper has answered.
+installHelper("""
+#!/bin/sh
+IFS= read -r first
+if [ "$first" != 'warmup\t/tmp/warm up.png' ]; then exit 1; fi
+printf 'OK 5\\nready'
+IFS= read -r second
+if [ "$second" = '/tmp/selection.png' ]; then printf 'ERROR 13\\nno text found'; fi
+""")
+if let worker = OCRWorker(frameTimeout: 2) {
+    worker.warmUp(at: "/tmp/warm up.png") { _ in }
+    let result = worker.recognize(at: "/tmp/selection.png", fast: false)
+    if case .rejected("no text found") = result {
+        check(true, "an early capture reads its own reply on the warmed server")
+    } else { check(false, "an early capture reads its own reply on the warmed server") }
+    worker.stop()
+} else { check(false, "warmup helper starts") }
+
+installHelper("#!/bin/sh\nIFS= read -r first; printf 'OK 5\\nr'; exec cat >/dev/null\n")
+if let worker = OCRWorker(frameTimeout: 0.2) {
+    let start = Date()
+    worker.warmUp(at: "/tmp/warmup.png") { _ in }
+    let result = worker.recognize(at: "/tmp/selection.png", fast: false)
+    if case .helperFailed = result {
+        check(true, "a stalled warmup releases the capture for a fresh helper")
+    } else { check(false, "a stalled warmup releases the capture for a fresh helper") }
+    check(Date().timeIntervalSince(start) < 2, "warmup obeys the frame deadline")
+    worker.stop()
+} else { check(false, "stalled warmup helper starts") }
+
 installHelper("#!/bin/sh\nwhile IFS= read -r line; do sleep 6; printf 'OK 5\\nhello'; done\n")
 if let worker = OCRWorker() {
     let outcome = worker.recognize(at: "/tmp/texts.png", fast: false)
@@ -139,6 +222,7 @@ if case .rejected = missingWorker {
     check(replacementCalls == 0, "worker startup failure does not retry a selection")
 } else { check(false, "worker startup failure is reported") }
 
+@MainActor
 func checkRealOCR() throws {
     guard CommandLine.arguments.count == 3 else {
         check(false, "real helper and fixture directory are required")
@@ -159,20 +243,31 @@ func checkRealOCR() throws {
         pasteboard.writeObjects(saved)
     }
 
-    var worker = OCRWorker()
+    let beforeWarmup = pasteboard.changeCount
+    var ready: Bool?
+    let englishProfile = LanguageProfile(ids: ["en"])!
+    var worker = OCRWorker.preparing(lines: [englishProfile.primarySample]) { _, success in
+        ready = success
+    }
     defer { worker?.stop() }
-    // Load the models first, the way the app does at launch. The neural
-    // engine compiles them the first time a picture is read, and a read that
-    // waits for that leaves the helper unable to read anything else, so the
-    // checks below would be measuring the cold start rather than the helper.
-    let chinesePath = URL(fileURLWithPath: CommandLine.arguments[2]).appendingPathComponent("chinese.png").path
-    let warmup = Process()
-    warmup.executableURL = URL(fileURLWithPath: CommandLine.arguments[1])
-    warmup.arguments = ["--warmup", chinesePath]
-    warmup.standardOutput = FileHandle.nullDevice
-    warmup.standardError = FileHandle.nullDevice
-    try warmup.run()
-    warmup.waitUntilExit()
+    let deadline = Date().addingTimeInterval(OCRWorker.accurateFrameTimeout + 2)
+    while worker != nil && ready == nil && Date() < deadline {
+        RunLoop.current.run(until: Date().addingTimeInterval(0.02))
+    }
+    check(ready == true, "launch prepares accurate OCR without a capture")
+    check(pasteboard.changeCount == beforeWarmup, "warmup leaves the clipboard untouched")
+    guard let english = OCRWorker.warmupImage(lines: ["Search Settings", "Save File"]) else {
+        check(false, "English test image renders")
+        return
+    }
+    defer { try? FileManager.default.removeItem(at: english) }
+    if let worker, case .success = worker.recognize(at: english.path, fast: false) {
+        let text = pasteboard.string(forType: .string) ?? ""
+        check(text.contains("Search Settings") && text.contains("Save File"),
+              "the warmed server copies the first English selection")
+    } else {
+        check(false, "the warmed server reads the first English selection")
+    }
     let fixtures: [(String, Bool, [String])] = [
         ("chinese", false, ["你好，世界。"]),
         ("mixed", false, ["偏好设置", "Preferences"]),
@@ -204,7 +299,7 @@ func checkRealOCR() throws {
 }
 
 do {
-    try checkRealOCR()
+    try MainActor.assumeIsolated { try checkRealOCR() }
 } catch {
     check(false, "real OCR integration failed: \(error)")
 }

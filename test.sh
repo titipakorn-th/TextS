@@ -16,7 +16,7 @@ cargo build
 swiftc -parse-as-library -enable-testing -emit-module -emit-library \
   -module-name TextS -target "$ARCH-apple-macosx13.0" -O \
   -framework AppKit -framework Carbon -framework ServiceManagement \
-  "$ROOT/src/App.swift" "$ROOT/src/Updater.swift" \
+  "$ROOT/src/App.swift" "$ROOT/src/Languages.swift" "$ROOT/src/Updater.swift" \
   -emit-module-path "$BUILD/TextS.swiftmodule" -o "$BUILD/libTextS.dylib"
 
 swiftc -enable-testing -module-name OCRTimeoutCheck \
